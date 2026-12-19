@@ -615,6 +615,27 @@ def split_report(report, report_id=KEYBOARD_REPORT_ID):
     return data[0], data[2:]
 
 
+# HID Remapper ccc5e06: the keyboard and absolute-pointer descriptors both start
+# with this keyboard input collection. Report 2 is a modifier byte followed by
+# 120 bits: 112 usages, five international usages, two language usages, padding.
+DONGLE_VID, DONGLE_PID = 0xCAFE, 0xBAF2
+DONGLE_KEYBOARD_PREFIX = bytes.fromhex(
+    "05 01 09 06 a1 01 85 02 05 07 19 e0 29 e7 15 00 25 01 75 01 95 08 81 02"
+    " 19 04 29 73 95 70 81 02 19 87 29 8b 95 05 81 02"
+    " 09 90 09 91 95 02 81 02 95 01 81 03"
+)
+DONGLE_USAGES = (*range(0x04, 0x74), *range(0x87, 0x8C), 0x90, 0x91)
+
+
+def split_dongle_report(report):
+    """Decode the pinned NKRO report, ignoring other input report IDs."""
+    data = bytes(report)
+    if len(data) != 17 or data[0] != 2:
+        return None
+    return data[1], [usage for bit, usage in enumerate(DONGLE_USAGES)
+                     if data[2 + bit // 8] & (1 << (bit % 8))]
+
+
 HIDRAW_SYSFS = "/sys/class/hidraw"
 
 
@@ -672,6 +693,8 @@ class HidrawReader(Reader):
         except OSError:
             return out
         for node in nodes:
+            if not self.eligible(node):
+                continue
             try:
                 with open(os.path.join(self.sysfs, node, "device", "uevent"), encoding="utf-8") as f:
                     product = hidraw_match(f.read(), self.vid, self.pid, self.name)
@@ -680,6 +703,9 @@ class HidrawReader(Reader):
             if product:
                 out.append((f"/dev/{node}", product))
         return out
+
+    def eligible(self, node):
+        return True
 
     def note(self, found):
         return hid_scan_note(found, self.vid, self.pid, self.name)
@@ -700,9 +726,12 @@ class HidrawReader(Reader):
         if not ready:
             return None
         report = os.read(fd, 64)  # hidraw hands over exactly one report per read
-        parts = split_report(report, self.report_id) if report else None
+        parts = self.decode_report(report) if report else None
         # A consumer or mouse report is not ours: nothing, as far as the keys go.
         return {"kind": "keys", "mods": parts[0], "keys": list(parts[1])} if parts else None
+
+    def decode_report(self, report):
+        return split_report(report, self.report_id)
 
     def close(self, fd):
         os.close(fd)
@@ -783,6 +812,8 @@ class HidKeysReader(Reader):
     def find(self):
         seen, out = set(), []
         for info in self.hid.enumerate(self.vid, self.pid):
+            if not self.eligible(info):
+                continue
             if self.name and self.name.lower() not in (info.get("product_string") or "").lower():
                 continue
             path = info["path"]
@@ -791,6 +822,9 @@ class HidKeysReader(Reader):
             seen.add(path)
             out.append((path, info.get("product_string") or "?"))
         return out
+
+    def eligible(self, info):
+        return True
 
     def note(self, found):
         return hid_scan_note(found, self.vid, self.pid, self.name)
@@ -818,9 +852,57 @@ class HidKeysReader(Reader):
 
     def read(self, dev, timeout):
         report = dev.read(64, timeout_ms=int(timeout * 1000))
-        parts = split_report(report, self.report_id) if report else None
+        parts = self.decode_report(report) if report else None
         # A consumer or mouse report is not ours: nothing, as far as the keys go.
         return {"kind": "keys", "mods": parts[0], "keys": list(parts[1])} if parts else None
+
+
+    def decode_report(self, report):
+        return split_report(report, self.report_id)
+
+
+class DongleHid:
+    """Opt-in receiver reader; do not mix two receiver paths in one HUD."""
+
+    def decode_report(self, report):
+        return split_dongle_report(report)
+
+    def find(self):
+        found = super().find()
+        with self._lock:
+            active = set(self._open)
+        if active:
+            return [(path, product) for path, product in found if path in active]
+        return found if len(found) == 1 else []
+
+
+class DongleHidrawReader(DongleHid, HidrawReader):
+    def note(self, found):
+        note = super().note(found)
+        return note.replace("60-zmk-layer-hud.rules", "61-zmk-layer-hud-universal-dongle.rules") if note else None
+
+    def open(self, path, product):
+        try:
+            return super().open(path, product)
+        except OpenFailed as e:
+            raise OpenFailed(e.lines[0], "hudfeed: for receiver keyboard access, install the optional "
+                             "contrib/udev/61-zmk-layer-hud-universal-dongle.rules and replug") from e
+
+    def eligible(self, node):
+        device = os.path.join(self.sysfs, node, "device")
+        try:
+            with open(os.path.join(device, "uevent"), encoding="utf-8") as f:
+                if not any(line.startswith("HID_ID=0003:") for line in f):
+                    return False
+            with open(os.path.join(device, "report_descriptor"), "rb") as f:
+                return f.read(len(DONGLE_KEYBOARD_PREFIX)) == DONGLE_KEYBOARD_PREFIX
+        except OSError:
+            return False
+
+
+class DongleHidKeysReader(DongleHid, HidKeysReader):
+    def eligible(self, info):
+        return (info.get("usage_page"), info.get("usage")) == (1, 6)
 
 
 # ---------- keymap (the config + its definitions, live reload) ----------
@@ -1113,34 +1195,40 @@ class Feed:
         rescan, dead_key_ms = float(feed_cfg["rescan_s"]), int(feed_cfg["dead_key_ms"])
         altgr = bool(int(feed_cfg["altgr"]))
         kb_name = name if name is not None else kb.get("name")
+        dongle_hid = kb.get("hid_format") == "universal-dongle"
+        serial_port = port if port is not None else ser.get("port")
+        if dongle_hid and not serial_port:
+            self.log("hudfeed: receiver mode needs serial.port; set it to the receiver's HUD CDC interface")
         # --raw logs what the readers decode, which is the typing: asked at every message, like a
         # keystroke is, so that nothing is logged while a secret is being typed (self.secure is
         # made below and read when a message arrives).
         raw_log = (lambda: self.secure is None or not self.secure.check()) if raw else False
         self.reader = SerialReader(
             self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
-            vid=vid if vid is not None else int(kb.get("vid", ZMK_VID)),
-            pid=pid if pid is not None else int(kb.get("pid", ZMK_PID)),
-            name=kb_name, port=port if port is not None else ser.get("port"),
+            vid=DONGLE_VID if dongle_hid else (vid if vid is not None else int(kb.get("vid", ZMK_VID))),
+            pid=DONGLE_PID if dongle_hid else (pid if pid is not None else int(kb.get("pid", ZMK_PID))),
+            name=None if dongle_hid else kb_name, port=serial_port,
             probe_s=float(ser.get("probe_s", 8.0)))
         self.ble = None
-        if ble and bt.get("enabled", True):
+        if ble and not dongle_hid and bt.get("enabled", True):
             self.ble = BleReader(self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
                                  address=ble_address if ble_address is not None else bt.get("address"),
                                  name=kb_name)
         # What is typed comes from the keyboard's HID reports, not from the signal channel: one
         # report per change, so nothing can be coalesced away.
         self.hid = None
-        if keys and hid_keys:
+        if keys and hid_keys and (not dongle_hid or serial_port):
             # Linux reads the kernel's hidraw node itself; everywhere else that is hidapi's job.
             # Not a preference: the PyPI wheel's backend is libusb, which needs an access no rule
             # here grants and detaches the kernel driver from the keyboard it opens.
             reader = HidrawReader if sys.platform.startswith("linux") else HidKeysReader
+            if dongle_hid:
+                reader = DongleHidrawReader if sys.platform.startswith("linux") else DongleHidKeysReader
             self.hid = reader(
                 self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
-                vid=vid if vid is not None else int(kb.get('vid', ZMK_VID)),
-                pid=pid if pid is not None else int(kb.get('pid', ZMK_PID)),
-                name=kb_name)
+                vid=DONGLE_VID if dongle_hid else (vid if vid is not None else int(kb.get('vid', ZMK_VID))),
+                pid=DONGLE_PID if dongle_hid else (pid if pid is not None else int(kb.get('pid', ZMK_PID))),
+                name=None if dongle_hid else kb_name)
         self.watcher = KeymapWatcher(self.source, self._emit, log) if (self.source is not None and keymap) else None
         # The active session: the page counts what it draws and reports it here (Hub.handler on
         # a WebSocket host, the panel's bridge on macOS), and this keeps it in the session's file.
