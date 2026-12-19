@@ -53,7 +53,10 @@ Dependencies: pyserial (`make venv`); bleak for BLE; python-websockets for the W
 macOS only -- Linux reads /dev/hidrawN itself (HidrawReader), because the wheel's Linux backend is
 libusb, which wants /dev/bus/usb and detaches the kernel HID driver; PyYAML (or yq) for the config;
 jeepney on Linux only, for the accessibility bus, where a password field with focus is seen
-(host/a11y.py); under Hyprland the session lock is seen on its control socket (host/sessionlock.py).
+(host/a11y.py); on Linux the session lock is seen on Hyprland's control socket or, under niri where
+the compositor does not say, by a locker's name (host/sessionlock.py).
+On Linux bleak brings dbus-fast, which the feed also uses to ask BlueZ for a keyboard that is already
+connected (bluez_objects).
 Not keymap-drawer: the drawing comes ready in the definitions `zmk-layer-hud import` wrote.
 """
 
@@ -71,6 +74,7 @@ import secrets
 import sys
 import termios
 import threading
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -90,6 +94,9 @@ ZMK_VID, ZMK_PID = 0x1D50, 0x615E
 BLE_SERVICE_UUID = "d1f0a7c2-6b3e-4f8a-9c21-5e7b4a0d9f31"
 BLE_SIGNAL_UUID = "d1f0a7c3-6b3e-4f8a-9c21-5e7b4a0d9f31"
 BLE_RETRY_MAX_S = 60  # longest gap between scans while none of them find anything
+# How long a connected keyboard BlueZ is still resolving holds the scan back: bleak's own connect
+# timeout (BleakClient's `timeout`, 30 s in 3.0.2), which is how long it waited before the feed did.
+BLE_RESOLVE_WAIT_S = 30
 
 
 class Stream:
@@ -423,6 +430,78 @@ class SerialReader(Reader):
 
 
 
+def printable(text, limit=64):
+    """A name a remote device chose for itself, made fit for a line of the log and for the pages:
+    whatever does not print becomes `?` (control characters and escapes, line and paragraph breaks,
+    the invisible and the direction-turning ones), and it is cut at `limit` characters."""
+    text = "".join(c if c.isprintable() else "?" for c in str(text))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def bluez_matches(objects, address=None, name=None, resolving=False):
+    """Every BlueZ device the keyboard may be connected as, from BlueZ's managed objects (path ->
+    interfaces -> properties): (path, address, name), in the order of their object paths. Connected
+    and exposing the module's service: a keyboard in use is connected and no longer advertises, so
+    a scan never finds it, but BlueZ already has it.
+
+    And with its services resolved (ServicesResolved): bleak's connect() waits for that, and when
+    it does not come in time, or the property is missing, bleak sends Disconnect on its way out
+    (bluezdbus/manager.py _wait_for_services_discovery, client.py disconnect_device), for a
+    keyboard the feed never connected. `resolving` gives the others instead: connected, the
+    service listed, the services not resolved yet.
+
+    The name is the device's own choice and goes into the log, of keyboards that are not read too,
+    so it comes back printable; `name` is matched against it as BlueZ gave it."""
+    matches = []
+    for path in sorted(objects):
+        props = objects[path].get("org.bluez.Device1")
+        if not props or not props["Connected"].value:
+            continue
+        found = props["Address"].value
+        if address and found.lower() != address.lower():
+            continue
+        if BLE_SERVICE_UUID not in [u.lower() for u in (props["UUIDs"].value if "UUIDs" in props else [])]:
+            continue
+        label = props["Name"].value if "Name" in props else found
+        if name and name.lower() not in label.lower():
+            continue
+        resolved = bool(props["ServicesResolved"].value) if "ServicesResolved" in props else False
+        if resolved == resolving:
+            continue
+        matches.append((path, found, printable(label)))
+    return matches
+
+
+def bluez_connected(objects, address=None, name=None):
+    """The BlueZ device the keyboard is connected as, or None; see bluez_matches. Of several it is
+    the first by object path: BlueZ lists its objects in no order to rely on, and which keyboard is
+    read must not change from one look to the next."""
+    matches = bluez_matches(objects, address, name)
+    return matches[0] if matches else None
+
+
+async def bluez_objects():
+    """BlueZ's managed objects, as bluez_connected reads them. Raises when BlueZ cannot be asked.
+
+    dbus_fast's call() does not raise on a D-Bus error reply, it returns it as a message of type
+    ERROR whose body is the error text (bleak checks every reply for this, bluezdbus/utils.py
+    assert_reply): with bluetoothd not running that is a str, which is no managed objects."""
+    from dbus_fast import BusType, Message
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.constants import MessageType
+    bus = MessageBus(bus_type=BusType.SYSTEM)
+    try:
+        await bus.connect()
+        reply = await bus.call(Message(destination="org.bluez", path="/",
+                                       interface="org.freedesktop.DBus.ObjectManager",
+                                       member="GetManagedObjects"))
+    finally:
+        bus.disconnect()    # also after a connect that failed: dbus_fast wants it either way
+    if reply.message_type != MessageType.METHOD_RETURN:
+        raise RuntimeError(f"BlueZ answered {reply.error_name}: {reply.body}")
+    return reply.body[0]
+
+
 class BleReader:
     """Reads the module's GATT service on its own thread, where bleak's event loop lives. Each
     notification is exactly one frame.
@@ -430,8 +509,9 @@ class BleReader:
     Two things make BLE harder than the serial port. The characteristic requires encryption, so
     the keyboard has to be bonded to this host already — pair it with the OS first, this cannot do
     it. And a keyboard connected as a HID peripheral stops advertising, so scanning never finds it
-    while it is in use. On macOS the connected keyboard is asked of CoreBluetooth instead
-    (_connected_macos); on Linux give `ble: {address: ...}`, its MAC address."""
+    while it is in use. So the connected keyboard is asked of the system instead: of CoreBluetooth
+    on macOS (_connected_macos), of BlueZ on Linux (_connected_bluez). `ble: {address: ...}` only
+    picks one of several (a MAC address on Linux)."""
 
     def __init__(self, emit, address=None, name=None, rescan=2.0, log=print, raw=False,
                  dead_key_ms=DEAD_KEY_MS, altgr=False):
@@ -440,6 +520,14 @@ class BleReader:
         self.altgr = altgr
         self._streams = set()  # live Streams, for resync()
         self._stop = threading.Event()
+        self._found_connected = None    # the device BlueZ had connected before the feed came (_connected_bluez)
+        self._said_disconnects = False  # that this bleak cannot leave it connected, said once (_let_go)
+        self._said_several = None       # which of several connected keyboards is read, as last said
+        self._resolving = None          # why nothing was found, while BlueZ resolves a keyboard (_connected_bluez)
+        self._resolving_since = None    # (path, when) of the keyboard seen resolving, look after look
+        self._stuck = None              # once one resolves for too long: the addresses the scan passes over
+        self._said_stuck = None         # ... as last said
+        self._clock = time.monotonic
 
     def start(self):
         threading.Thread(target=self._run, name="ble-read", daemon=True).start()
@@ -469,12 +557,140 @@ class BleReader:
             device = await self._connected_macos()
             if device is not None:
                 return device
+        elif sys.platform.startswith("linux"):
+            device = await self._connected_bluez()
+            if device is not None or self._resolving:
+                return device       # nor a scan while BlueZ resolves one: it would hand that keyboard over
         if self.address:
             return await BleakScanner.find_device_by_address(self.address, timeout=self.rescan)
+        stuck = self._stuck or frozenset()
         return await BleakScanner.find_device_by_filter(
             lambda d, ad: (BLE_SERVICE_UUID in (ad.service_uuids or [])
-                           and (not self.name or self.name.lower() in (d.name or "").lower())),
+                           and (not self.name or self.name.lower() in (d.name or "").lower())
+                           and not (stuck and str(d.address).lower() in stuck)),
             timeout=self.rescan)
+
+    async def _connected_bluez(self):
+        """The keyboard BlueZ already has connected, or None; see bluez_connected. Wrapped the way
+        bleak's own scanner wraps what it finds, so BleakClient takes it by its path.
+
+        It is remembered as found here, which is what keeps the feed from disconnecting it: BlueZ's
+        link is shared by every application, the keyboard types through it, and it was connected
+        when the feed looked (_let_go). One that drops between this and the client, so that bleak
+        connects it again, is left connected all the same: it is how it was found that counts.
+
+        With several such keyboards connected the first by object path is read, as bluez_connected
+        has it, and the log says which and how to pick: once, until what it says changes.
+
+        One whose services BlueZ has not resolved yet is left to the next look (bluez_matches says
+        why), and so is the scan: a scan hands over a connected keyboard as soon as BlueZ says
+        anything new of it, and a keyboard the scan hands over is closed with a Disconnect
+        (_left_connected). `_resolving` then says so, for the loop's log.
+
+        For BLE_RESOLVE_WAIT_S at most, as long as bleak's own connect would have waited: a keyboard
+        that never resolves would otherwise keep the scan from ever finding another one. After
+        that the scan runs again, as it did before the feed waited, but it passes over the stuck
+        keyboard and every other one BlueZ is still resolving (`_stuck`, their addresses), so none
+        of them is handed over by the scan however it resolves; each is taken by this lookup, when
+        it is. With `ble.address` set there is nothing else to scan for, the stuck keyboard is the
+        one it names, so the wait goes on."""
+        from bleak.backends.device import BLEDevice
+        self._found_connected = self._resolving = self._stuck = None
+        try:
+            objects = await bluez_objects()
+            matches = bluez_matches(objects, self.address, self.name)
+            waiting = [] if matches else bluez_matches(objects, self.address, self.name, resolving=True)
+        except Exception:
+            return None      # no system bus, no BlueZ, an answer we cannot read: the scan, as before
+        if not waiting:
+            self._resolving_since = self._said_stuck = None
+        else:
+            path, address, label = waiting[0]
+            now = self._clock()
+            if self._resolving_since is None or self._resolving_since[0] != path:
+                self._resolving_since = (path, now)
+            if self.address or now - self._resolving_since[1] < BLE_RESOLVE_WAIT_S:
+                self._resolving = (f"{label} ({address}) is connected and BlueZ has not resolved its services yet: "
+                                   "looking again rather than connect to it now")
+            else:
+                self._stuck = frozenset(a.lower() for _, a, _ in waiting)
+                if self._said_stuck != address:
+                    self._said_stuck = address
+                    self.log(f"hudfeed: BlueZ has not resolved the services of {label} ({address}) in "
+                             f"{BLE_RESOLVE_WAIT_S} s: scanning for another keyboard too (the scan passes over "
+                             "every keyboard BlueZ is still resolving and leaves them connected)")
+        if not matches:
+            return None
+        path, address, label = matches[0]
+        if len(matches) > 1:
+            others = ", ".join(f"{n} ({a})" for _, a, n in matches[1:])
+            note = (f"{len(matches)} connected BLE keyboards have the layer signal: reading {label} ({address}), "
+                    f"not {others}; `ble.address` in the config picks one (`keyboard.name` does too, and also "
+                    "picks the keyboard the serial and HID readers take)")
+            if note != self._said_several:
+                self._said_several = note
+                self.log(f"hudfeed: {note}")
+        self._found_connected = BLEDevice(address, label, {"path": path, "props": {}})
+        return self._found_connected
+
+    @contextlib.asynccontextmanager
+    async def _left_connected(self, client, device):
+        """Around a session, inside the client: on the way out a keyboard the BlueZ lookup found
+        (_connected_bluez) is let go of first (_let_go). What decides is how the keyboard was
+        found, not who connected it: one the scan handed over closes as it always did, with
+        bleak's Disconnect, as does every keyboard on macOS. That is usually a keyboard bleak
+        connected itself, but not always: BlueZ may connect one that wakes during the scan, and
+        bleak, finding it connected, then skips Connect and still disconnects it here."""
+        try:
+            yield
+        finally:
+            if device is self._found_connected:
+                await self._let_go(client, device.name or str(device.address))
+
+    async def _let_go(self, client, name):
+        """Makes closing `client` leave the keyboard connected to the system. BLEAK'S PRIVATE
+        MEMBERS ARE USED HERE: it has no public way to do this.
+
+        What bleak 3.0.2 does (backends/bluezdbus/client.py), found connected or not: disconnect(),
+        which leaving `async with BleakClient` calls, sends Device1.Disconnect while its
+        `_is_connected` is true (lines 407-417), and a task of its own sends the same when the
+        event loop ends with the client never closed (`_disconnect_monitor`, 333-362). Either
+        asks BlueZ to disconnect the keyboard, whose link every application shares. BleakClient
+        and BlueZClientArgs have nothing to ask for anything else.
+
+        So the client is put in the state bleak itself leaves it in when the keyboard goes away
+        (on_connected_changed, 170-185): `_is_connected` false, the `_disconnect_monitor_event` set
+        and forgotten, `_cleanup_all()` run. disconnect() then only closes the client's own D-Bus
+        connection. Notifications are stopped first, the public way, as the keyboard stays. A bleak
+        whose client lacks any of the three is closed as before, which disconnects, and that is
+        said once. bleak is pinned in host/requirements.txt, and hudfeed_test.py (BleakBluez) runs
+        bleak's own client through this, so a bump that changes it fails there.
+
+        Not covered: a connect() that fails after bleak has opened its bus disconnects from inside
+        bleak (disconnect_device, 208-240), before there is a client to let go of. The way it
+        fails most, services BlueZ has not resolved, is kept from it (bluez_matches); a keyboard
+        that drops or is resolved again between the look and the connect() is not.
+
+        Checked by running bleak 3.0.2's client, manager and connect() against a simulated BlueZ
+        (hudfeed_test.py, SimBluez); NOT on hardware, so what BlueZ and a keyboard do when the feed
+        leaves this way has not been seen."""
+        if not client.is_connected:
+            return      # it went by itself: bleak has nothing left to disconnect
+        backend = getattr(client, "_backend", None)
+        if not (hasattr(backend, "_is_connected") and hasattr(backend, "_disconnect_monitor_event")
+                and callable(getattr(backend, "_cleanup_all", None))):
+            if not self._said_disconnects:
+                self._said_disconnects = True
+                self.log(f"hudfeed: this bleak cannot leave {name} connected: when the feed stops reading it, "
+                         "bleak sends BlueZ a Disconnect for it")
+            return
+        with contextlib.suppress(Exception):
+            await client.stop_notify(BLE_SIGNAL_UUID)
+        backend._is_connected = False
+        monitor, backend._disconnect_monitor_event = backend._disconnect_monitor_event, None
+        if monitor is not None:
+            monitor.set()
+        backend._cleanup_all()
 
     async def _connected_macos(self):
         """The keyboard macOS already has connected, or None. A bonded keyboard in use is connected
@@ -529,14 +745,15 @@ class BleReader:
                 device = None
 
             if device is None:
-                note = failed or ("no BLE keyboard with the layer signal connected or advertising yet" + (
-                    "" if self.address or sys.platform == "darwin" else
-                    "; a connected keyboard does not advertise, so it may need `ble: {address: ...}`"))
+                note = failed or self._resolving or "no BLE keyboard with the layer signal connected or advertising yet"
                 if note != said:
                     said = note
                     self.log(f"hudfeed: {note}")
+                # A keyboard BlueZ is resolving is there, and is read the first look after it is
+                # resolved: those looks keep to the rescan instead of backing off like an empty one.
+                wait = self.rescan if self._resolving else wait
                 await self._pause(wait)
-                wait = min(wait * 2, BLE_RETRY_MAX_S)
+                wait = self.rescan if self._resolving else min(wait * 2, BLE_RETRY_MAX_S)
                 continue
 
             failed = await self._session(BleakClient, device)
@@ -557,14 +774,20 @@ class BleReader:
         await asyncio.to_thread(self._stop.wait, seconds)
 
     async def _session(self, BleakClient, device):
-        """Reads one connection until it drops. -> None once it has been read, else why not."""
-        name = device.name or str(device.address)
+        """Reads one connection until it drops. -> None once it has been read, else why not.
+
+        The name is the device's own choice, whichever way it was found (a scan names it after
+        BlueZ's Alias or what it advertised, CoreBluetooth after what it says), and every line of
+        the log about it and the pages' device name are written with it: so it is made printable
+        here, where they all take it. Names are matched as they came, before this."""
+        name = printable(device.name or str(device.address))
         reading = False
         stream = Stream(self.emit, name, self.dead_key_ms, self.raw, self.log, self.altgr)
         self._streams.add(stream)
         gone = asyncio.Event()
         try:
-            async with BleakClient(device, disconnected_callback=lambda _: gone.set()) as client:
+            async with BleakClient(device, disconnected_callback=lambda _: gone.set()) as client, \
+                    self._left_connected(client, device):
                 import time
 
                 def on_notify(_sender, data):
@@ -613,6 +836,27 @@ def split_report(report, report_id=KEYBOARD_REPORT_ID):
     if len(data) < 2:
         return None
     return data[0], data[2:]
+
+
+# HID Remapper ccc5e06: the keyboard and absolute-pointer descriptors both start
+# with this keyboard input collection. Report 2 is a modifier byte followed by
+# 120 bits: 112 usages, five international usages, two language usages, padding.
+DONGLE_VID, DONGLE_PID = 0xCAFE, 0xBAF2
+DONGLE_KEYBOARD_PREFIX = bytes.fromhex(
+    "05 01 09 06 a1 01 85 02 05 07 19 e0 29 e7 15 00 25 01 75 01 95 08 81 02"
+    " 19 04 29 73 95 70 81 02 19 87 29 8b 95 05 81 02"
+    " 09 90 09 91 95 02 81 02 95 01 81 03"
+)
+DONGLE_USAGES = (*range(0x04, 0x74), *range(0x87, 0x8C), 0x90, 0x91)
+
+
+def split_dongle_report(report):
+    """Decode the pinned NKRO report, ignoring other input report IDs."""
+    data = bytes(report)
+    if len(data) != 17 or data[0] != 2:
+        return None
+    return data[1], [usage for bit, usage in enumerate(DONGLE_USAGES)
+                     if data[2 + bit // 8] & (1 << (bit % 8))]
 
 
 HIDRAW_SYSFS = "/sys/class/hidraw"
@@ -672,6 +916,8 @@ class HidrawReader(Reader):
         except OSError:
             return out
         for node in nodes:
+            if not self.eligible(node):
+                continue
             try:
                 with open(os.path.join(self.sysfs, node, "device", "uevent"), encoding="utf-8") as f:
                     product = hidraw_match(f.read(), self.vid, self.pid, self.name)
@@ -680,6 +926,9 @@ class HidrawReader(Reader):
             if product:
                 out.append((f"/dev/{node}", product))
         return out
+
+    def eligible(self, node):
+        return True
 
     def note(self, found):
         return hid_scan_note(found, self.vid, self.pid, self.name)
@@ -700,9 +949,12 @@ class HidrawReader(Reader):
         if not ready:
             return None
         report = os.read(fd, 64)  # hidraw hands over exactly one report per read
-        parts = split_report(report, self.report_id) if report else None
+        parts = self.decode_report(report) if report else None
         # A consumer or mouse report is not ours: nothing, as far as the keys go.
         return {"kind": "keys", "mods": parts[0], "keys": list(parts[1])} if parts else None
+
+    def decode_report(self, report):
+        return split_report(report, self.report_id)
 
     def close(self, fd):
         os.close(fd)
@@ -783,6 +1035,8 @@ class HidKeysReader(Reader):
     def find(self):
         seen, out = set(), []
         for info in self.hid.enumerate(self.vid, self.pid):
+            if not self.eligible(info):
+                continue
             if self.name and self.name.lower() not in (info.get("product_string") or "").lower():
                 continue
             path = info["path"]
@@ -791,6 +1045,9 @@ class HidKeysReader(Reader):
             seen.add(path)
             out.append((path, info.get("product_string") or "?"))
         return out
+
+    def eligible(self, info):
+        return True
 
     def note(self, found):
         return hid_scan_note(found, self.vid, self.pid, self.name)
@@ -818,9 +1075,57 @@ class HidKeysReader(Reader):
 
     def read(self, dev, timeout):
         report = dev.read(64, timeout_ms=int(timeout * 1000))
-        parts = split_report(report, self.report_id) if report else None
+        parts = self.decode_report(report) if report else None
         # A consumer or mouse report is not ours: nothing, as far as the keys go.
         return {"kind": "keys", "mods": parts[0], "keys": list(parts[1])} if parts else None
+
+
+    def decode_report(self, report):
+        return split_report(report, self.report_id)
+
+
+class DongleHid:
+    """Opt-in receiver reader; do not mix two receiver paths in one HUD."""
+
+    def decode_report(self, report):
+        return split_dongle_report(report)
+
+    def find(self):
+        found = super().find()
+        with self._lock:
+            active = set(self._open)
+        if active:
+            return [(path, product) for path, product in found if path in active]
+        return found if len(found) == 1 else []
+
+
+class DongleHidrawReader(DongleHid, HidrawReader):
+    def note(self, found):
+        note = super().note(found)
+        return note.replace("60-zmk-layer-hud.rules", "61-zmk-layer-hud-universal-dongle.rules") if note else None
+
+    def open(self, path, product):
+        try:
+            return super().open(path, product)
+        except OpenFailed as e:
+            raise OpenFailed(e.lines[0], "hudfeed: for receiver keyboard access, install the optional "
+                             "contrib/udev/61-zmk-layer-hud-universal-dongle.rules and replug") from e
+
+    def eligible(self, node):
+        device = os.path.join(self.sysfs, node, "device")
+        try:
+            with open(os.path.join(device, "uevent"), encoding="utf-8") as f:
+                if not any(line.startswith("HID_ID=0003:") for line in f):
+                    return False
+            with open(os.path.join(device, "report_descriptor"), "rb") as f:
+                return f.read(len(DONGLE_KEYBOARD_PREFIX)) == DONGLE_KEYBOARD_PREFIX
+        except OSError:
+            return False
+
+
+class DongleHidKeysReader(DongleHid, HidKeysReader):
+    def eligible(self, info):
+        return (info.get("usage_page"), info.get("usage")) == (1, 6)
 
 
 # ---------- keymap (the config + its definitions, live reload) ----------
@@ -934,12 +1239,15 @@ def any_of(probes):
 
 # What each probe is, for the log and the doctor.
 PROBE_WORDS = {"carbon": "macOS's secure input", "terminals": "the terminals' prompts",
-               "a11y": "the accessibility bus", "lock": "Hyprland's session lock"}
+               "a11y": "the accessibility bus", "lock": "the session lock"}
 
 
 def probe_report(environ=os.environ):
-    """One line per probe, for `--probes` and `zmk-layer-hud doctor`: its name, `on`, `off` or
-    `none` (not for this system), and why. Asked here rather than in the doctor because the probes
+    """One line per probe, for `--probes` and `zmk-layer-hud doctor`: its name, `on`, `off`,
+    `partial` (on, but seeing only what is named: a session lock the compositor does not say,
+    which is niri's, and Hyprland's where its socket has no answer; a Hyprland socket in the
+    environment is asked first, in a niri session too) or `none` (not for this
+    system), and why. Asked here rather than in the doctor because the probes
     need the venv (jeepney) and the feed's own tables."""
     lines = []
 
@@ -982,14 +1290,25 @@ def probe_report(environ=os.environ):
                 say("a11y", "on", "the apps expose their widgets (org.a11y.Status IsEnabled)" if enabled else
                     "IsEnabled is off: the feed turns it on when it starts (feed.accessibility), and a browser "
                     "running since before needs starting again")
+    # As sessionlock.probe goes: Hyprland's socket is asked where there is one, niri's or not; what
+    # it does not say (and niri, which never does) leaves the lockers' process names, which is
+    # `partial` whichever compositor's socket led there.
     path = sessionlock.socket_path(environ)
-    if not path:
-        say("lock", "off", "no Hyprland (HYPRLAND_INSTANCE_SIGNATURE unset, or no control socket): a lock screen is not seen")
+    by_name = (f"a locker is looked for by process name ({', '.join(sessionlock.LOCKERS)}, and `feed.lockers` in "
+               "the config), and one not named is not seen, a lock screen built into a shell among them")
+    if not path and not sessionlock.niri_socket_path(environ):
+        say("lock", "off", "no Hyprland or niri (HYPRLAND_INSTANCE_SIGNATURE and NIRI_SOCKET unset, or no "
+                            "control socket): a lock screen is not seen")
+    elif not path:
+        say("lock", "partial", f"niri does not say whether the session is locked (its IPC has no lock state): {by_name}")
     else:
         got = sessionlock.locked(path)
-        say("lock", "on", "Hyprland does not say (no solitaryBlockedBy in `hyprctl -j monitors`): a locker is looked for "
-            f"by name ({', '.join(sessionlock.LOCKERS)})" if got is None else
-            f"Hyprland says the session is {'locked' if got else 'unlocked'}")
+        if got is None:
+            say("lock", "partial", "Hyprland's socket does not say whether the session is locked (no answer from it, "
+                "or no solitaryBlockedBy in `hyprctl -j monitors`, which an older Hyprland does not have): "
+                f"{by_name}")
+        else:
+            say("lock", "on", f"Hyprland says the session is {'locked' if got else 'unlocked'}")
     return lines
 
 
@@ -1113,34 +1432,40 @@ class Feed:
         rescan, dead_key_ms = float(feed_cfg["rescan_s"]), int(feed_cfg["dead_key_ms"])
         altgr = bool(int(feed_cfg["altgr"]))
         kb_name = name if name is not None else kb.get("name")
+        dongle_hid = kb.get("hid_format") == "universal-dongle"
+        serial_port = port if port is not None else ser.get("port")
+        if dongle_hid and not serial_port:
+            self.log("hudfeed: receiver mode needs serial.port; set it to the receiver's HUD CDC interface")
         # --raw logs what the readers decode, which is the typing: asked at every message, like a
         # keystroke is, so that nothing is logged while a secret is being typed (self.secure is
         # made below and read when a message arrives).
         raw_log = (lambda: self.secure is None or not self.secure.check()) if raw else False
         self.reader = SerialReader(
             self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
-            vid=vid if vid is not None else int(kb.get("vid", ZMK_VID)),
-            pid=pid if pid is not None else int(kb.get("pid", ZMK_PID)),
-            name=kb_name, port=port if port is not None else ser.get("port"),
+            vid=DONGLE_VID if dongle_hid else (vid if vid is not None else int(kb.get("vid", ZMK_VID))),
+            pid=DONGLE_PID if dongle_hid else (pid if pid is not None else int(kb.get("pid", ZMK_PID))),
+            name=None if dongle_hid else kb_name, port=serial_port,
             probe_s=float(ser.get("probe_s", 8.0)))
         self.ble = None
-        if ble and bt.get("enabled", True):
+        if ble and not dongle_hid and bt.get("enabled", True):
             self.ble = BleReader(self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
                                  address=ble_address if ble_address is not None else bt.get("address"),
                                  name=kb_name)
         # What is typed comes from the keyboard's HID reports, not from the signal channel: one
         # report per change, so nothing can be coalesced away.
         self.hid = None
-        if keys and hid_keys:
+        if keys and hid_keys and (not dongle_hid or serial_port):
             # Linux reads the kernel's hidraw node itself; everywhere else that is hidapi's job.
             # Not a preference: the PyPI wheel's backend is libusb, which needs an access no rule
             # here grants and detaches the kernel driver from the keyboard it opens.
             reader = HidrawReader if sys.platform.startswith("linux") else HidKeysReader
+            if dongle_hid:
+                reader = DongleHidrawReader if sys.platform.startswith("linux") else DongleHidKeysReader
             self.hid = reader(
                 self._emit, log=log, raw=raw_log, rescan=rescan, dead_key_ms=dead_key_ms, altgr=altgr,
-                vid=vid if vid is not None else int(kb.get('vid', ZMK_VID)),
-                pid=pid if pid is not None else int(kb.get('pid', ZMK_PID)),
-                name=kb_name)
+                vid=DONGLE_VID if dongle_hid else (vid if vid is not None else int(kb.get('vid', ZMK_VID))),
+                pid=DONGLE_PID if dongle_hid else (pid if pid is not None else int(kb.get('pid', ZMK_PID))),
+                name=None if dongle_hid else kb_name)
         self.watcher = KeymapWatcher(self.source, self._emit, log) if (self.source is not None and keymap) else None
         # The active session: the page counts what it draws and reports it here (Hub.handler on
         # a WebSocket host, the panel's bridge on macOS), and this keeps it in the session's file.
@@ -1158,7 +1483,7 @@ class Feed:
         self.watched = ()
         self.secure_wanted = bool(int(feed_cfg.get("secure_input", 1)))
         if self.secure_wanted:
-            probes = {"carbon": carbon_probe(), "terminals": terminal_probe(), "lock": sessionlock.probe(log)}
+            probes = {"carbon": carbon_probe(), "terminals": terminal_probe(), "lock": sessionlock.probe(log, extra=feed_cfg.get("lockers"))}
             if a11y.available():
                 self.focus = a11y.PasswordFocus(log=log, enable=bool(int(feed_cfg.get("accessibility", 1))))
                 probes["a11y"] = self.focus.probe
@@ -1209,7 +1534,7 @@ class Feed:
             self.log("hudfeed: secure input is off (feed.secure_input: 0): what is typed into a password field reaches "
                      "the pages" if not self.secure_wanted else
                      "hudfeed: nothing here sees a secret being typed (no macOS switch, no terminals, no accessibility "
-                     "bus, no Hyprland): what is typed into a password field reaches the pages")
+                     "bus, no session lock): what is typed into a password field reaches the pages")
             self.emit({"kind": "secure", "on": False, "watched": []})
         if self.watcher:
             self.watcher.start()
@@ -1482,8 +1807,8 @@ def parse_args(argv=None):
     p.add_argument("--serial", metavar="DEV", help="the keyboard's serial port, instead of finding it by vid/pid "
                                                    "(default: config `serial.port`)")
     p.add_argument("--no-ble", action="store_true", help="do not look for BLE keyboards")
-    p.add_argument("--ble-address", help="address of the BLE keyboard (default: config `ble.address`); needed where a "
-                                         "connected keyboard no longer advertises")
+    p.add_argument("--ble-address", help="address of the BLE keyboard, to pick one of several "
+                                         "(default: config `ble.address`)")
     p.add_argument("--no-hid-keys", action="store_true",
                    help="do not read the keyboard's HID reports for the typed-keys strip "
                         "(needs Input Monitoring on macOS); layers and positions are unaffected")
@@ -1494,7 +1819,7 @@ def parse_args(argv=None):
                    help="keep no session files (config `feed.sessions: 0`): the counts last as long as the page")
     p.add_argument("--debug", action="store_true", help="log layer messages to stderr")
     p.add_argument("--probes", action="store_true",
-                   help="say which probes see a secret being typed on this system, one per line (name, on|off|none, "
+                   help="say which probes see a secret being typed on this system, one per line (name, on|off|partial|none, "
                         "why), and exit; what `zmk-layer-hud doctor` reads")
     p.add_argument("--raw", action="store_true",
                    help="DEBUG ONLY: log every decoded frame and HID report, your typing included; "

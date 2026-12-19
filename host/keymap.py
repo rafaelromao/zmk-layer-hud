@@ -122,6 +122,7 @@ FEED_DEFAULTS = {
     "session_poll_s": 1,       # how often the session files are looked at for `zmk-layer-hud session` changes
     "secure_input": 1,         # while a password field has focus or a terminal asks for a password, pass on nothing typed (0: pass it all)
     "accessibility": 1,        # (Linux) tell the apps assistive technology is wanted, so a password field with focus is seen (0: leave that setting alone)
+    "lockers": [],             # (Linux) process names of lock screens to look for besides hyprlock, swaylock, gtklock and waylock, where the compositor does not say (niri)
     # Native default; a configured 0/1 wins. Linux: US-International (ç is AltGr+,), macOS: Option.
     "altgr": int(sys.platform.startswith("linux")),
 }
@@ -559,20 +560,21 @@ def parse_layers_and_combos(doc, n_keys):
             raise KeymapError(f"layer {name} has {len(keys)} keys, the layout has {n_keys}")
         layers[name] = keys
     combos = []
-    raw_combos = doc.get("combos") or []
     resolved = None
     try:
         from keymap_drawer.keymap import KeymapData
-        kd = KeymapData(layers=raw_layers, combos=raw_combos, layout=None, config=None)
-        resolved = [(c.key_positions, {"t": c.key.tap, "h": c.key.hold, "s": c.key.shifted, "type": c.key.type},
-                     c.layers) for c in kd.combos]
+        kd = KeymapData(layers=raw_layers, combos=doc.get("combos") or [], layout=None, config=None)
+        # The drawer's own resolved key, as it writes it: tap, hold, shifted, left, right and type,
+        # short aliases and all, straight into norm_key. left and right are its fields, so nothing
+        # of a combo's is dropped on the way through it.
+        resolved = [(c.key_positions, c.key.model_dump(), c.layers) for c in kd.combos]
     except ImportError:
         pass
     except Exception as e:
         raise KeymapError(f"keymap-drawer rejected the combos: {e}") from e
     if resolved is None:
         resolved = []
-        for c in raw_combos:
+        for c in doc.get("combos") or []:
             positions = c.get("p", c.get("key_positions"))
             if not positions:
                 continue  # trigger-key combos need keymap-drawer to resolve

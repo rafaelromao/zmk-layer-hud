@@ -154,3 +154,32 @@ over USB, notifications on the module's own GATT service over BLE. Both drop rat
 the module cannot delay a keystroke however slow the host is. The listener works off ZMK's
 layer-state events, so every way of switching layers is reported and behaviours that watch key
 presses — auto-layer, adaptive keys, caps word, sticky keys — never see anything.
+
+## Universal Dongle: single-keyboard HUD
+
+Use a Universal Dongle firmware with the Layer HUD relay, and a Rommana central
+built with the Layer HUD service. Keep just one receiver attached and type from
+one keyboard at a time: the USB HID reports merge input from all its keyboards.
+Set these in the Rommana HUD config (merge them with existing sections):
+
+```yaml
+keyboard:
+  hid_format: universal-dongle
+serial:
+  port: /dev/ttyACM0   # replace with the actual HUD interface; macOS: /dev/cu.usbmodem…
+```
+
+This uses USB CDC for layers/positions and the receiver's USB keyboard interface
+for typed characters. It does not attach directly to keyboard BLE profiles.
+On Linux, grant access to the CDC interface using the receiver's instructions.
+If hidraw access is denied, separately install
+[`61-zmk-layer-hud-universal-dongle.rules`](../contrib/udev/61-zmk-layer-hud-universal-dongle.rules)
+before systemd's seat rule, reload udev and replug; it targets only the receiver's
+keyboard interface. On macOS, allow Input Monitoring for the HUD process as for
+direct USB ZMK input. Do not run the HUD as root. With `feed --no-hid-keys` the
+layer/position path remains usable without typed characters.
+
+To validate, start the HUD with this config and use a disposable editor: check
+both halves, a combo and modifiers, then unplug the receiver while holding a
+modifier and verify the HUD resets. Repeat using direct USB/BLE with the normal
+config to check that direct input is unchanged.

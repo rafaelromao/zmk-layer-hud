@@ -1,0 +1,5 @@
+# Optional: install separately only if you use the Universal Dongle HUD reader.
+# Match the receiver USB ID via the HID parent, then only its keyboard interface.
+# Keep the configuration/telemetry interface and other input devices unchanged.
+SUBSYSTEM=="hidraw", KERNELS=="0003:CAFE:BAF2.*", ENV{.ZMKHUD_RECEIVER}="1"
+SUBSYSTEM=="hidraw", ENV{.ZMKHUD_RECEIVER}=="1", ATTRS{bInterfaceNumber}=="00", TAG+="uaccess"
