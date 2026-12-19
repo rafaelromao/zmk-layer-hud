@@ -22,11 +22,13 @@ between the vim layers. Rendered by `docs/make-gif.sh` from `docs/demo-vim.json`
 - **Any ZMK keyboard**: a small ZMK module on the keyboard; on the host, `import` draws its keymap.
 - **Live**: under `sync --watch`, edit the keymap or its drawing and the HUD redraws; every size
   and timing lives in one config file.
-- **Native panels**: a macOS overlay panel, a Hyprland layer-shell panel on Linux.
+- **Native panels**: a macOS overlay panel, a layer-shell panel on Linux (Hyprland or niri).
 
 ## Requirements
 
-- macOS, or Linux running Hyprland (the panel is a layer-shell surface).
+- macOS, or Linux running Hyprland or niri (the panel is a layer-shell surface). On niri the global
+  shortcuts need niri 26.04 or newer, for the `include optional=true` they are read through (see
+  [Hidden, and at login](#hidden-and-at-login)); on an older niri they are left unbound.
 - Python 3.10 or newer. `setup` builds a virtualenv; on macOS, Apple's `/usr/bin/python3` is 3.9
   and is not enough on its own.
 - A ZMK keyboard whose firmware you can build and flash, and its zmk-config: a GitHub URL, or a
@@ -174,6 +176,23 @@ work:
   Resting the pointer on it also opens the HUD's stats column, laid out across in the shell's
   popout: the same tiles the HUD shows (`stats:` in the config picks them). If it does not appear,
   run `omarchy-restart-shell`: the shell caches the plugins it has loaded.
+- On Noctalia v5, `zmk-layer-hud menubar enable` puts the same icon in the bar. It installs the
+  plugin `zmk/layer-hud`, enables it, and adds a `zmk-hud` widget to the end of every enabled bar
+  that `bar.order` names. It looks and works like the macOS one -- the live WPM beside the keyboard glyph, dimmed while the
+  HUD is hidden, struck through while it is not running -- its three WPMs a right-click away
+  (`zmk-layer-hud menubar wpm current|average|top` does the same), and the HUD's stats in its
+  tooltip. It needs Noctalia running to load the plugin; if the icon does not appear,
+  `noctalia msg config-reload`. A bar it cannot read or change is said, not skipped over, and
+  `menubar disable` takes the icon out of every bar before it removes the plugin: with Noctalia not
+  running it says so and leaves the plugin where it is, so run it again once the shell is up. The
+  plugin's directory, `~/.local/share/noctalia/plugins/layer-hud`, is named for the end of its id
+  alone, which another plugin can share: `enable`, `disable` and `uninstall` replace or remove it
+  only when the `plugin.toml` in it opens with the id `zmk/layer-hud`. Anything else there is left
+  alone and said: `enable` fails for it, since the HUD's plugin cannot go in, while `disable` and
+  `uninstall` still take the icon out of the bars and succeed. Under
+  niri the HUD first opens in the screen's top-right corner (niri does not say how much room a bar
+  takes), which on a bar along the top edge can be over the icon: drag the HUD once, and its place
+  is saved.
 
 Two global shortcuts do the same from the keyboard, on both systems: **Ctrl+Alt+L** shows or
 hides the HUD, and **Ctrl+Alt+Gui+L** (Cmd on macOS, Super on Omarchy) starts or stops it. The
@@ -191,6 +210,17 @@ off.
   The binds stay after the HUD stops, so the power shortcut starts it again. They unbind those keys
   first, so anything else bound to them stops working. A config change takes effect on the next
   start, and `uninstall` removes both the file and the line.
+- **On niri** they are binds in its config's KDL: every `start` writes `~/.config/niri/zmk-layer-hud.kdl`
+  (one `binds` block) and the first one appends `include optional=true "zmk-layer-hud.kdl"` to the
+  end of `config.kdl`, keeping a copy as `config.kdl.bak-zmk-layer-hud` first. niri merges binds
+  from included files, the last for a key winning, so the include being last takes these keys from
+  whatever had them. niri watches its config files and reads them again by itself when one changes;
+  `start` also asks (`niri msg action load-config-file`) so a change lands without the wait. The
+  binds stay after the HUD stops, and `uninstall` removes both the file and the line. They are
+  `repeat=false` binds (niri repeats a held bind otherwise), and they need niri 26.04 or newer,
+  which is where niri's docs put `include optional=true`: `start` reads `niri --version`, and on an
+  older niri leaves `config.kdl` alone and says so, the HUD starting all the same. A version it
+  cannot read is not a reason to leave them out.
 
 `zmk-layer-hud autostart enable` starts the HUD hidden at every login, and `autostart disable`
 stops doing so; it leaves a running HUD alone.
@@ -218,7 +248,7 @@ flags of any one of them, and [docs/cli.md](docs/cli.md) has every verb's in one
 | `heatmap [live\|session\|physical\|speed\|off]` | what the keys glow with: what was just typed, every press this session on the layer on screen or on all of them, each key's time, or nothing |
 | `doctor` | check this machine and say what is missing |
 | `autostart [enable\|disable]` | start the HUD hidden at login, counting from the first keystroke, or stop doing so |
-| `menubar [enable\|disable\|wpm]` | the icon that shows, hides or starts the HUD, with its WPM (`wpm current\|average\|top` picks it): in the macOS menubar, and on Omarchy a plugin for its bar |
+| `menubar [enable\|disable\|wpm]` | the icon that shows, hides or starts the HUD, with its WPM (`wpm current\|average\|top` picks it): in the macOS menubar, and as a bar plugin on Omarchy 4 and Noctalia v5 |
 | `setup` | prepare this machine: packages, virtualenv, config, permissions |
 | `update`, `uninstall` | fetch a newer tree; remove the tree and the command |
 | `keymap` | check the HUD's own files load: the config and the definitions import wrote |
@@ -295,6 +325,7 @@ Where things live, and what moves them:
 | `ZMKHUD_REF` | `latest` | what `install.sh` and `update` fetch: `latest` (the newest release), a release's tag like `v1.0.0`, or a branch |
 | `ZMKHUD_RESERVE` | `0` | what `start --reserve` sets |
 | `ZMKHUD_DEBUG` | unset | the panel and the feed log every layer message with a timestamp (never the key positions) |
+| `ZMKHUD_DRAG` | unset | (Linux) `1` makes the panel log its drags to `panel.log`: where the pointer was pressed and moved on the HUD, and the margins saved (never keys) |
 
 ### Sessions
 
@@ -361,8 +392,14 @@ is on), the system turns on secure input. On Linux, a password field with focus 
 accessibility bus, where the apps -- browsers, password managers, polkit's dialog -- say which
 widget has focus and what it is. For that the feed tells them assistive technology is wanted, as a
 screen reader would; a browser running since before shows nothing until it is started again, and
-`feed.accessibility: 0` leaves that setting alone. Under Hyprland the session lock is seen too, on
-Hyprland's own socket, so the unlock password goes nowhere. On both systems, while a terminal is
+`feed.accessibility: 0` leaves that setting alone. The session lock is seen too — under Hyprland
+on its own socket; under niri, where the compositor says nothing, and under a Hyprland whose socket
+does not say, by the process name of hyprlock, swaylock, gtklock or waylock, and of any lock screen
+`feed.lockers` names — so the unlock password goes nowhere. By name, a lock screen built into a
+shell is seen only once its process is named there (`feed.lockers: [name]`, as `comm` in `/proc`
+spells it). `zmk-layer-hud doctor` cannot tell whether the lock screen in use is one of the named,
+so wherever the lock is seen by name only — under niri, unless a Hyprland socket in the session's
+environment answers instead — its session lock row is a warning, never ok. On both systems, while a terminal is
 asking for a password -- `sudo`, `ssh`, `su`, anything that reads a line with echo off -- the feed
 sees that too. Either way it then passes on nothing typed: no characters, no keys lit, no layer
 changes, nothing counted. The strip clears, the board dims and the banner says `secure input ·
@@ -468,6 +505,39 @@ is held, groups positions pressed within the combo term into the combo the drawe
 a one-shot layer on screen through its key's flash, and shows typed characters in a strip below.
 A key also glows once it is pressed, and cools over `hud.heatmap_ms` (3 s; `0` turns it off): a
 live heatmap of what was just typed, where a key struck again and again stays warm longest.
+
+A combo in the drawing may also say what it makes with Ctrl and with Ctrl and Shift, which is what a
+mod-morph makes: `left` is the Ctrl legend and `right` the Ctrl+Shift one, next to `t` (plain) and
+`s` (Shift). `left` is what turns this on. A combo with it draws the legend for the modifiers held
+when it fires; one without it is drawn as always, a Shift held or not, and a `right` alone says
+nothing. The legends reach the HUD with the definitions, so run `zmk-layer-hud sync` after adding them.
+
+```yaml
+combos:
+  - p: [0, 1]
+    k: {t: "(", s: ")", left: "==", right: "!="}
+    l: [Base]
+```
+
+Plain shows `(` with `)` small, Shift shows `)` with `(` small, Ctrl shows `==` with `!=` small, and
+Ctrl+Shift shows `!=` with `==` small. With `left` but no `right`, Ctrl and Ctrl+Shift both show
+`left`, nothing small. What counts as held is read from the keys, on the premise that a mod-morph's
+modifiers are left out of the keyboard's report while it runs:
+- a key that is down and carries the modifier in its legend: a Ctrl or Shift key, or a home-row mod
+  whose hold legend has it. The key is what it was on the layers it went down on. A hold-tap counts
+  while it is down, whether or not it has turned into its hold yet (not checked on a keyboard, and
+  what ZMK does may depend on the hold-tap's flavour);
+- Ctrl also from the keyboard's report, when no key carries it. Shift never is: a sticky Shift, or
+  caps word, reaches the HUD only in the report, where (the premise, not checked on a keyboard) a
+  macro's own Shift is too and the two cannot be told apart, so only a Shift key held down is read;
+- the combo's own keys are never a modifier held for it;
+- with Command or Option held on a key outside a combo that has `left`, no pill is drawn: the
+  premise (not checked on a keyboard) is that what it makes is then a shortcut, which its legends do
+  not describe. It is still counted as the combo that fired.
+
+Without what is typed to go by (`--no-hid-keys`), a combo with `left` waits `hud.combo_decide_ms`
+(300 ms), or the first release of one of its keys, before its pill is drawn, for a modifier report
+that trails its keys; any other combo is drawn at once.
 
 Beside the panel, a block of its own, headed by the HUD's name, says how the typing goes. A click
 on the heading opens [the landing page](https://rafaelromao.github.io/zmk-layer-hud/) in the
@@ -591,6 +661,29 @@ beside anything that is wrong. What it cannot see:
   Privacy & Security → Bluetooth). `… over BLE, not read` means it connected but found no signal
   service: the firmware was built without `CONFIG_ZMK_LAYER_SIGNAL_GATT`, or macOS has cached the
   keyboard's services from an older firmware — remove and re-pair it.
+  On Linux the feed asks BlueZ (on the system bus) for a connected keyboard that lists the signal
+  service, so no address is needed there either: `ble.address` only picks one of several. With
+  several connected and none picked, the feed reads the first by BlueZ's object path, the same
+  one every time, and its log names it and the others; `ble.address` picks one. `keyboard.name`
+  does too, but it also picks the keyboard the serial and HID readers take. BlueZ may still list
+  the services it cached from an older firmware; if the feed never finds the keyboard,
+  `bluetoothctl remove <address>` and pair it again. A keyboard the feed finds already connected
+  through BlueZ, the feed does not disconnect, when it stops (quit, restart, update) or when it
+  cannot read it: BlueZ's link is shared by every application, and the library (bleak) sends
+  BlueZ a `Disconnect` for what it closes, so the feed lets go of the keyboard first. bleak has
+  no setting for that; the feed reaches into its internals, for the version pinned in
+  `host/requirements.txt`, and with a bleak that lacks them it says in its log that it cannot
+  leave the keyboard connected. A keyboard the scan finds is closed with bleak's `Disconnect`
+  as before, and that includes one BlueZ connected by itself while the scan ran. bleak also
+  sends `Disconnect` for a keyboard whose services BlueZ does not resolve in time, so while
+  BlueZ is resolving them the feed looks again later (`… has not resolved its services yet`),
+  for 30 s at most, as long as bleak itself waits. After that it also scans for another
+  keyboard with the signal, passing that one over and leaving it connected; with `ble.address`
+  set it keeps waiting, as the address names that keyboard. What remains: if the keyboard
+  drops, or BlueZ resolves its services again, in the moment between the feed's look and
+  bleak's connect, bleak's failed connect still sends `Disconnect` for it. All of this is
+  tested against bleak's own code on a simulated BlueZ and has not been checked on hardware: if
+  the keyboard does drop off, `bluetoothctl connect <address>` asks BlueZ to connect it again.
 - **`no definitions yet`**: `start` waits for `import` to have drawn the keymap:
   `zmk-layer-hud import <your zmk-config>`, or with `keymap:` set, `zmk-layer-hud import`.
 - **No `layers` lines**: `zmk-layer-hud feed --raw` logs every frame it decodes, so silence there
@@ -616,9 +709,12 @@ beside anything that is wrong. What it cannot see:
   feed turns on, so a browser from before the first start needs starting again. An app that
   exposes nothing (no accessibility bus, `GTK_A11Y=none`, a toolkit of its own) gives no sign, and
   there the strip shows what is typed and the board lights its keys. The session lock is seen
-  under Hyprland alone (by name -- hyprlock, swaylock, gtklock, waylock -- where Hyprland does not
-  say); another compositor's lock screen is not. `zmk-layer-hud doctor` says what sees a secret
-  being typed here. Stop the HUD, or record with it hidden, when that matters.
+  under Hyprland (from its own socket, by name -- hyprlock, swaylock, gtklock, waylock -- where
+  Hyprland does not say) and under niri (by name only, its IPC having no lock state); by name, a
+  lock screen built into a shell is seen once `feed.lockers` names its process. Another
+  compositor's lock screen is not. `zmk-layer-hud doctor` says what sees a secret
+  being typed here, and warns of what is seen only in part (a lock seen by name: niri's, and
+  Hyprland's where it does not say). Stop the HUD, or record with it hidden, when that matters.
 - A terminal's prompt is seen when it reads a line with echo off, as `sudo`, `ssh`, `su`, `passwd`
   and `getpass` do. One that takes the keys raw, one at a time -- `sudo` with `pwfeedback`,
   `systemd-ask-password`, a pinentry, a prompt that masks with stars -- is not, and nor is a prompt
@@ -641,8 +737,8 @@ keymap conversion in Python, and the page under node.
 is put together. Commit messages start with a Conventional Commits type (`feat:`, `fix:`, `docs:`...):
 releases are made from them by release-please, and CI runs every platform's suites on each pull
 request ([Commits, CI and releases](docs/development.md#commits-ci-and-releases)). On release pull
-requests, and on any labelled `release-validation`, the real HUD is also started on macOS and under
-Hyprland ([End-to-end validation](docs/development.md#end-to-end-validation)).
+requests, and on any labelled `release-validation`, the real HUD is also started on macOS, under
+Hyprland and under niri ([End-to-end validation](docs/development.md#end-to-end-validation)).
 
 ## License
 
