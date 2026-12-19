@@ -15,7 +15,7 @@ Every verb of `zmk-layer-hud`, as its own `--help` prints it. Written by `make c
 - [`log`](#log) — follow the panel and feed logs
 - [`doctor`](#doctor) — check this machine and say what is missing
 - [`autostart`](#autostart) — start the HUD hidden at login, counting from the first keystroke, or stop doing so
-- [`menubar`](#menubar) — the icon that shows, hides or starts the HUD, with its WPM: macOS's menubar, Omarchy's bar
+- [`menubar`](#menubar) — the icon that shows, hides or starts the HUD, with its WPM: the macOS menubar, Omarchy's bar, Noctalia's bar
 - [`setup`](#setup) — set this machine up (packages, venv, config, permissions)
 - [`update`](#update) — fetch a newer tree over this one
 - [`uninstall`](#uninstall) — remove the tree and the command
@@ -219,7 +219,8 @@ options:
 ```text
 usage: zmk-layer-hud menubar [-h] [{status,enable,disable,wpm}] [{current,average,top}]
 
-the icon that shows, hides or starts the HUD, with its WPM: macOS's menubar, Omarchy's bar
+the icon that shows, hides or starts the HUD, with its WPM: the macOS menubar, Omarchy's bar,
+Noctalia's bar
 
 positional arguments:
   {status,enable,disable,wpm}
@@ -427,8 +428,8 @@ options:
                         config `serial.port`)
   --no-ble              do not look for BLE keyboards
   --ble-address BLE_ADDRESS
-                        address of the BLE keyboard (default: config `ble.address`); needed where
-                        a connected keyboard no longer advertises
+                        address of the BLE keyboard, to pick one of several (default: config
+                        `ble.address`)
   --no-hid-keys         do not read the keyboard's HID reports for the typed-keys strip (needs
                         Input Monitoring on macOS); layers and positions are unaffected
   --no-inject           refuse messages sent in by a WebSocket client (layers, press, release,
@@ -438,7 +439,8 @@ options:
                         as the page
   --debug               log layer messages to stderr
   --probes              say which probes see a secret being typed on this system, one per line
-                        (name, on|off|none, why), and exit; what `zmk-layer-hud doctor` reads
+                        (name, on|off|partial|none, why), and exit; what `zmk-layer-hud doctor`
+                        reads
   --raw                 DEBUG ONLY: log every decoded frame and HID report, your typing included;
                         nothing is logged while secure input is on
 ```
